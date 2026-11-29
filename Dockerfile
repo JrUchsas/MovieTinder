@@ -61,7 +61,7 @@ COPY --from=vendor /var/www/html/vendor ./vendor
 COPY --from=assets /app/public/build ./public/build
 
 RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache \
-    && printf "max_execution_time = 60\nmemory_limit = 256M\n" > /usr/local/etc/php/conf.d/app.ini \
+    && printf "max_execution_time = 60\nmemory_limit = 256M\nopcache.enable = 1\nopcache.memory_consumption = 128\nopcache.interned_strings_buffer = 16\nopcache.max_accelerated_files = 10000\nopcache.validate_timestamps = 0\n" > /usr/local/etc/php/conf.d/app.ini \
     && chown -R www-data:www-data storage bootstrap/cache
 
 # Bind Apache to Render's $PORT, cache config/views, run SQL migrations when not on MongoDB, and start Apache

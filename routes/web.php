@@ -18,16 +18,16 @@ Route::get('/', function () {
 Route::get('dashboard', function (Request $request) {
     $userId = $request->user()->id;
 
-    $totalSwipes = Swipe::where('user_id', $userId)->count();
-    $totalLiked = Swipe::where('user_id', $userId)->where('is_liked', true)->count();
-    $totalPassed = Swipe::where('user_id', $userId)->where('is_liked', false)->count();
-
-    $recentMovieIds = Swipe::where('user_id', $userId)
-        ->where('is_liked', true)
+    $swipes = Swipe::where('user_id', $userId)
         ->latest()
-        ->take(4)
-        ->pluck('movie_id')
-        ->all();
+        ->get(['movie_id', 'is_liked']);
+
+    $totalSwipes = $swipes->count();
+    $likedSwipes = $swipes->where('is_liked', true);
+    $totalLiked = $likedSwipes->count();
+    $totalPassed = $totalSwipes - $totalLiked;
+
+    $recentMovieIds = $likedSwipes->take(4)->pluck('movie_id')->all();
 
     $recentMoviesById = Movie::whereIn('_id', $recentMovieIds)->get()->keyBy('id');
     $recentWatchlist = collect($recentMovieIds)
