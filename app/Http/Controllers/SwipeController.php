@@ -53,14 +53,8 @@ class SwipeController extends Controller
             $unseenMovies = $this->tmdbService->getTrendingMovies($userId, $parsedGenreId);
         }
 
-        // Attach trailer key and watch providers to each movie card
-        $enrichedMovies = array_map(function (array $movie): array {
-            $tmdbId = (int) $movie['id'];
-            $movie['trailer_key'] = $this->tmdbService->getMovieTrailerKey($tmdbId);
-            $movie['providers'] = $this->tmdbService->getWatchProviders($tmdbId);
-
-            return $movie;
-        }, $unseenMovies);
+        // Attach trailer key and watch providers concurrently for the next 20 unseen movies
+        $enrichedMovies = $this->tmdbService->enrichDeckMovies(array_slice($unseenMovies, 0, 20));
 
         return Inertia::render('Movies/Swipe', [
             'movies' => $enrichedMovies,
@@ -121,8 +115,16 @@ class SwipeController extends Controller
             ->get()
             ->keyBy('id');
 
+        $tmdbIds = $likedSwipes
+            ->map(static fn (Swipe $swipe): ?int => ($movie = $moviesById->get($swipe->movie_id)) ? (int) $movie->tmdb_id : null)
+            ->filter()
+            ->values()
+            ->all();
+
+        $enrichedByTmdbId = $this->tmdbService->enrichWatchlistMovies($tmdbIds);
+
         $movies = $likedSwipes
-            ->map(function (Swipe $userSwipe) use ($moviesById): ?array {
+            ->map(function (Swipe $userSwipe) use ($moviesById, $enrichedByTmdbId): ?array {
                 $movie = $moviesById->get($userSwipe->movie_id);
 
                 if (! $movie) {
@@ -130,9 +132,10 @@ class SwipeController extends Controller
                 }
 
                 $tmdbId = (int) $movie->tmdb_id;
-                $details = $this->tmdbService->getMovieDetails($tmdbId);
-                $trailerKey = $this->tmdbService->getMovieTrailerKey($tmdbId);
-                $providers = $this->tmdbService->getWatchProviders($tmdbId);
+                $meta = $enrichedByTmdbId[$tmdbId] ?? [];
+                $details = $meta['details'] ?? [];
+                $trailerKey = $meta['trailer_key'] ?? null;
+                $providers = $meta['providers'] ?? [];
 
                 return [
                     'id' => $movie->id,
