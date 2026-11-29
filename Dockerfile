@@ -61,6 +61,7 @@ COPY --from=vendor /var/www/html/vendor ./vendor
 COPY --from=assets /app/public/build ./public/build
 
 RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache \
+    && printf "max_execution_time = 60\nmemory_limit = 256M\n" > /usr/local/etc/php/conf.d/app.ini \
     && chown -R www-data:www-data storage bootstrap/cache
 
 # Bind Apache to Render's $PORT, cache config/views, run SQL migrations when not on MongoDB, and start Apache
@@ -72,5 +73,6 @@ CMD ["sh", "-c", "\
     php artisan view:cache && \
     if [ \"${DB_CONNECTION}\" = \"sqlite\" ] && [ ! -f database/database.sqlite ]; then touch database/database.sqlite && chown www-data:www-data database/database.sqlite; fi && \
     if [ \"${DB_CONNECTION}\" = \"mongodb\" ]; then php artisan migrate --path=database/migrations/mongodb --force; else php artisan migrate --force; fi && \
+    chown -R www-data:www-data storage bootstrap/cache && \
     apache2-foreground \
 "]

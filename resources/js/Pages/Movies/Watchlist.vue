@@ -239,7 +239,7 @@ const saveScheduledDate = () => {
     );
 };
 
-const deleteMovie = (movieId: number) => {
+const deleteMovie = (movieId: string | number) => {
     if (confirm('Are you sure you want to remove this movie from your watchlist?')) {
         router.delete(`/watchlist/${movieId}`, {
             preserveScroll: true,

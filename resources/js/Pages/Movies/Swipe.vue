@@ -125,7 +125,7 @@ const handleSwipe = (isLiked: boolean) => {
         isSubmitting.value = false;
     }, 200);
 
-    // Send POST request via Inertia router with fallback to axios
+    // Send POST request via axios so swiping saves immediately without reloading the full deck
     const payload = {
         tmdb_id: movie.id,
         title: movie.title,
@@ -133,14 +133,7 @@ const handleSwipe = (isLiked: boolean) => {
         is_liked: isLiked,
     };
 
-    router.post('/swipe', payload, {
-        preserveState: true,
-        preserveScroll: true,
-        only: [],
-        onError: () => {
-            axios.post('/swipe', payload).catch(console.error);
-        },
-    });
+    axios.post('/swipe', payload).catch(console.error);
 };
 
 // Drag event listeners

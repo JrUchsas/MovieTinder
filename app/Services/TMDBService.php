@@ -4,6 +4,9 @@ namespace App\Services;
 
 use App\Models\Movie;
 use App\Models\Swipe;
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\Pool;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 
@@ -36,6 +39,143 @@ class TMDBService
     }
 
     /**
+     * Build an authenticated TMDB HTTP client with a short timeout.
+     */
+    protected function buildRequest(): PendingRequest
+    {
+        $request = Http::acceptJson()->timeout(5);
+        $token = config('services.tmdb.token');
+
+        if (! empty($token)) {
+            $request = $request->withToken($token);
+        }
+
+        return $request;
+    }
+
+    /**
+     * Build query parameters including the configured TMDB API key if set.
+     *
+     * @param  array<string, mixed>  $params
+     * @return array<string, mixed>
+     */
+    protected function buildQueryParams(array $params = []): array
+    {
+        $apiKey = config('services.tmdb.api_key');
+
+        if (! empty($apiKey)) {
+            $params['api_key'] = $apiKey;
+        }
+
+        return $params;
+    }
+
+    /**
+     * Deduplicate a list of TMDB movie payloads by ID.
+     *
+     * @param  array<int, array<string, mixed>>  $movies
+     * @return array<int, array<string, mixed>>
+     */
+    protected function deduplicateMovies(array $movies): array
+    {
+        $uniqueMovies = [];
+        $seenIds = [];
+
+        foreach ($movies as $movie) {
+            if (isset($movie['id']) && ! in_array($movie['id'], $seenIds, true)) {
+                $seenIds[] = $movie['id'];
+                $uniqueMovies[] = $movie;
+            }
+        }
+
+        return $uniqueMovies;
+    }
+
+    /**
+     * Filter out movies that the user has already swiped on.
+     *
+     * @param  array<int, array<string, mixed>>  $movies
+     * @return array<int, array<string, mixed>>
+     */
+    protected function filterUnseenMovies(array $movies, int|string $userId): array
+    {
+        $swipedTmdbIds = $this->getSwipedTmdbIds($userId);
+
+        $unseenMovies = array_filter($movies, static function (array $movie) use ($swipedTmdbIds): bool {
+            return isset($movie['id']) && ! in_array((int) $movie['id'], $swipedTmdbIds, true);
+        });
+
+        return array_values($unseenMovies);
+    }
+
+    /**
+     * Extract the best YouTube trailer or teaser key from TMDB video results.
+     *
+     * @param  array<int, array<string, mixed>>  $results
+     */
+    protected function extractTrailerKey(array $results): ?string
+    {
+        foreach ($results as $video) {
+            if (
+                isset($video['site'], $video['type'], $video['key'])
+                && $video['site'] === 'YouTube'
+                && ($video['type'] === 'Trailer' || $video['type'] === 'Teaser')
+            ) {
+                return $video['key'];
+            }
+        }
+
+        return $results[0]['key'] ?? null;
+    }
+
+    /**
+     * Extract up to 5 streaming providers (prioritizing BD, then US, then first available region).
+     *
+     * @param  array<string, mixed>  $results
+     * @return array<int, array<string, string|null>>
+     */
+    protected function extractWatchProviders(array $results): array
+    {
+        $bdResults = array_merge(
+            $results['BD']['flatrate'] ?? [],
+            $results['BD']['rent'] ?? [],
+            $results['BD']['buy'] ?? []
+        );
+
+        if ($bdResults === []) {
+            $bdResults = array_merge(
+                $results['US']['flatrate'] ?? [],
+                $results['US']['rent'] ?? []
+            );
+        }
+
+        if ($bdResults === []) {
+            $firstCountry = reset($results);
+            if (is_array($firstCountry)) {
+                $bdResults = array_merge(
+                    $firstCountry['flatrate'] ?? [],
+                    $firstCountry['rent'] ?? []
+                );
+            }
+        }
+
+        $providers = [];
+        $seenNames = [];
+
+        foreach ($bdResults as $provider) {
+            if (isset($provider['provider_name']) && ! in_array($provider['provider_name'], $seenNames, true)) {
+                $seenNames[] = $provider['provider_name'];
+                $providers[] = [
+                    'name' => $provider['provider_name'],
+                    'logo' => isset($provider['logo_path']) ? "https://image.tmdb.org/t/p/w92{$provider['logo_path']}" : null,
+                ];
+            }
+        }
+
+        return array_slice($providers, 0, 5);
+    }
+
+    /**
      * Fetch movies (trending or filtered by genre) from TMDB and filter out movies swiped by the user.
      *
      * @return array<int, array<string, mixed>>
@@ -43,83 +183,44 @@ class TMDBService
     public function getTrendingMovies(int|string $userId, ?int $genreId = null): array
     {
         $cacheKey = ! empty($genreId) ? "tmdb_genre_movies_{$genreId}" : 'tmdb_trending_movies_day';
+        $movies = Cache::get($cacheKey);
 
-        $movies = Cache::remember($cacheKey, now()->addHours(6), function () use ($genreId): array {
-            $token = config('services.tmdb.token');
-            $apiKey = config('services.tmdb.api_key');
-
-            $request = Http::acceptJson();
-
-            if (! empty($token)) {
-                $request->withToken($token);
-            }
-
-            $queryParams = [];
-            if (! empty($apiKey)) {
-                $queryParams['api_key'] = $apiKey;
-            }
+        if (! is_array($movies) || $movies === []) {
+            $request = $this->buildRequest();
+            $queryParams = $this->buildQueryParams();
 
             if (! empty($genreId)) {
                 $today = now()->format('Y-m-d');
-                $genrePopularParams = array_merge($queryParams, [
+                $popRes = $request->get("{$this->baseUrl}/discover/movie", array_merge($queryParams, [
                     'with_genres' => $genreId,
                     'sort_by' => 'popularity.desc',
-                ]);
-                $genreUpcomingParams = array_merge($queryParams, [
+                ]));
+                $upRes = $request->get("{$this->baseUrl}/discover/movie", array_merge($queryParams, [
                     'with_genres' => $genreId,
                     'primary_release_date.gte' => $today,
                     'sort_by' => 'popularity.desc',
-                ]);
+                ]));
 
-                $popRes = $request->get("{$this->baseUrl}/discover/movie", $genrePopularParams);
-                $upRes = $request->get("{$this->baseUrl}/discover/movie", $genreUpcomingParams);
+                $popular = $popRes->successful() ? $popRes->json('results', []) : [];
+                $upcoming = $upRes->successful() ? $upRes->json('results', []) : [];
 
-                $popular = $popRes->failed() ? [] : $popRes->json('results', []);
-                $upcoming = $upRes->failed() ? [] : $upRes->json('results', []);
+                $movies = $this->deduplicateMovies(array_merge($popular, $upcoming));
+            } else {
+                $trendingResponse = $request->get("{$this->baseUrl}/trending/movie/day", $queryParams);
+                $upcomingResponse = $request->get("{$this->baseUrl}/movie/upcoming", $queryParams);
 
-                $allGenreMovies = array_merge($popular, $upcoming);
-                $uniqueMovies = [];
-                $seenIds = [];
-                foreach ($allGenreMovies as $movie) {
-                    if (isset($movie['id']) && ! in_array($movie['id'], $seenIds, true)) {
-                        $seenIds[] = $movie['id'];
-                        $uniqueMovies[] = $movie;
-                    }
-                }
+                $trending = $trendingResponse->successful() ? $trendingResponse->json('results', []) : [];
+                $upcoming = $upcomingResponse->successful() ? $upcomingResponse->json('results', []) : [];
 
-                return $uniqueMovies;
+                $movies = $this->deduplicateMovies(array_merge($trending, $upcoming));
             }
 
-            // For All Categories: Fetch both trending and upcoming movies to present a rich mix
-            $trendingResponse = $request->get("{$this->baseUrl}/trending/movie/day", $queryParams);
-            $upcomingResponse = $request->get("{$this->baseUrl}/movie/upcoming", $queryParams);
-
-            $trending = $trendingResponse->failed() ? [] : $trendingResponse->json('results', []);
-            $upcoming = $upcomingResponse->failed() ? [] : $upcomingResponse->json('results', []);
-
-            // Combine and deduplicate
-            $allMovies = array_merge($trending, $upcoming);
-            $uniqueMovies = [];
-            $seenIds = [];
-            foreach ($allMovies as $movie) {
-                if (isset($movie['id']) && ! in_array($movie['id'], $seenIds, true)) {
-                    $seenIds[] = $movie['id'];
-                    $uniqueMovies[] = $movie;
-                }
+            if ($movies !== []) {
+                Cache::put($cacheKey, $movies, now()->addHours(6));
             }
+        }
 
-            return $uniqueMovies;
-        });
-
-        // Get array of TMDB IDs that the specified user has already swiped on
-        $swipedTmdbIds = $this->getSwipedTmdbIds($userId);
-
-        // Filter out movies that the user has swiped on
-        $unseenMovies = array_filter($movies, function (array $movie) use ($swipedTmdbIds): bool {
-            return isset($movie['id']) && ! in_array((int) $movie['id'], $swipedTmdbIds, true);
-        });
-
-        return array_values($unseenMovies);
+        return $this->filterUnseenMovies($movies, $userId);
     }
 
     /**
@@ -129,36 +230,23 @@ class TMDBService
      */
     public function getUpcomingMovies(int|string $userId): array
     {
-        $movies = Cache::remember('tmdb_upcoming_movies', now()->addHours(6), function (): array {
-            $token = config('services.tmdb.token');
-            $apiKey = config('services.tmdb.api_key');
+        $cacheKey = 'tmdb_upcoming_movies';
+        $movies = Cache::get($cacheKey);
 
-            $request = Http::acceptJson();
-            if (! empty($token)) {
-                $request->withToken($token);
+        if (! is_array($movies) || $movies === []) {
+            $response = $this->buildRequest()->get(
+                "{$this->baseUrl}/movie/upcoming",
+                $this->buildQueryParams()
+            );
+
+            $movies = $response->successful() ? $response->json('results', []) : [];
+
+            if ($movies !== []) {
+                Cache::put($cacheKey, $movies, now()->addHours(6));
             }
-            $queryParams = [];
-            if (! empty($apiKey)) {
-                $queryParams['api_key'] = $apiKey;
-            }
+        }
 
-            $response = $request->get("{$this->baseUrl}/movie/upcoming", $queryParams);
-
-            if ($response->failed()) {
-                return [];
-            }
-
-            return $response->json('results', []);
-        });
-
-        // Get array of TMDB IDs that the specified user has already swiped on
-        $swipedTmdbIds = $this->getSwipedTmdbIds($userId);
-
-        $unseenMovies = array_filter($movies, function (array $movie) use ($swipedTmdbIds): bool {
-            return isset($movie['id']) && ! in_array((int) $movie['id'], $swipedTmdbIds, true);
-        });
-
-        return array_values($unseenMovies);
+        return $this->filterUnseenMovies($movies, $userId);
     }
 
     /**
@@ -172,35 +260,16 @@ class TMDBService
             return $this->getTrendingMovies($userId);
         }
 
-        $token = config('services.tmdb.token');
-        $apiKey = config('services.tmdb.api_key');
-
-        $request = Http::acceptJson();
-        if (! empty($token)) {
-            $request->withToken($token);
-        }
-
-        $queryParams = ['query' => $query];
-        if (! empty($apiKey)) {
-            $queryParams['api_key'] = $apiKey;
-        }
-
-        $response = $request->get("{$this->baseUrl}/search/movie", $queryParams);
+        $response = $this->buildRequest()->get(
+            "{$this->baseUrl}/search/movie",
+            $this->buildQueryParams(['query' => $query])
+        );
 
         if ($response->failed()) {
             return [];
         }
 
-        $results = $response->json('results', []);
-
-        // Filter out swiped movies
-        $swipedTmdbIds = $this->getSwipedTmdbIds($userId);
-
-        $unseenMovies = array_filter($results, function (array $movie) use ($swipedTmdbIds): bool {
-            return isset($movie['id']) && ! in_array((int) $movie['id'], $swipedTmdbIds, true);
-        });
-
-        return array_values($unseenMovies);
+        return $this->filterUnseenMovies($response->json('results', []), $userId);
     }
 
     /**
@@ -222,43 +291,180 @@ class TMDBService
         }
 
         $tmdbId = $likedMovie->tmdb_id;
+        $cacheKey = "tmdb_recommended_movies_{$tmdbId}";
+        $recommended = Cache::get($cacheKey);
 
-        $recommended = Cache::remember("tmdb_recommended_movies_{$tmdbId}", now()->addHours(6), function () use ($tmdbId): array {
-            $token = config('services.tmdb.token');
-            $apiKey = config('services.tmdb.api_key');
+        if (! is_array($recommended) || $recommended === []) {
+            $response = $this->buildRequest()->get(
+                "{$this->baseUrl}/movie/{$tmdbId}/recommendations",
+                $this->buildQueryParams()
+            );
 
-            $request = Http::acceptJson();
+            $recommended = $response->successful() ? $response->json('results', []) : [];
 
-            if (! empty($token)) {
-                $request->withToken($token);
+            if ($recommended !== []) {
+                Cache::put($cacheKey, $recommended, now()->addHours(6));
             }
+        }
 
-            $queryParams = [];
-            if (! empty($apiKey)) {
-                $queryParams['api_key'] = $apiKey;
-            }
-
-            $response = $request->get("{$this->baseUrl}/movie/{$tmdbId}/recommendations", $queryParams);
-
-            if ($response->failed()) {
-                return [];
-            }
-
-            return $response->json('results', []);
-        });
-
-        if (empty($recommended)) {
+        if ($recommended === []) {
             return $this->getTrendingMovies($userId);
         }
 
-        // Get array of TMDB IDs that the user has already swiped on
-        $swipedTmdbIds = $this->getSwipedTmdbIds($userId);
+        return $this->filterUnseenMovies($recommended, $userId);
+    }
 
-        $unseen = array_filter($recommended, function (array $movie) use ($swipedTmdbIds): bool {
-            return isset($movie['id']) && ! in_array((int) $movie['id'], $swipedTmdbIds, true);
-        });
+    /**
+     * Enrich swipe deck movies concurrently with trailer keys and watch providers.
+     *
+     * @param  array<int, array<string, mixed>>  $movies
+     * @return array<int, array<string, mixed>>
+     */
+    public function enrichDeckMovies(array $movies): array
+    {
+        if ($movies === []) {
+            return [];
+        }
 
-        return array_values($unseen);
+        $tmdbIds = array_values(array_unique(array_map(
+            static fn (array $movie): int => (int) $movie['id'],
+            $movies
+        )));
+
+        $enriched = $this->fetchMovieMetadataBatch($tmdbIds, includeDetails: false);
+
+        return array_map(static function (array $movie) use ($enriched): array {
+            $tmdbId = (int) $movie['id'];
+            $movie['trailer_key'] = $enriched[$tmdbId]['trailer_key'] ?? null;
+            $movie['providers'] = $enriched[$tmdbId]['providers'] ?? [];
+
+            return $movie;
+        }, $movies);
+    }
+
+    /**
+     * Batch-fetch details, trailers, and watch providers for watchlist movies concurrently.
+     *
+     * @param  array<int, int>  $tmdbIds
+     * @return array<int, array{details: array<string, mixed>, trailer_key: string|null, providers: array<int, array<string, string|null>>}>
+     */
+    public function enrichWatchlistMovies(array $tmdbIds): array
+    {
+        if ($tmdbIds === []) {
+            return [];
+        }
+
+        return $this->fetchMovieMetadataBatch(array_values(array_unique($tmdbIds)), includeDetails: true);
+    }
+
+    /**
+     * Fetch cached or concurrent pooled TMDB metadata for a list of movie IDs.
+     *
+     * @param  array<int, int>  $tmdbIds
+     * @return array<int, array{details: array<string, mixed>, trailer_key: string|null, providers: array<int, array<string, string|null>>}>
+     */
+    protected function fetchMovieMetadataBatch(array $tmdbIds, bool $includeDetails): array
+    {
+        $cacheKeys = [];
+        foreach ($tmdbIds as $tmdbId) {
+            $cacheKeys[] = "tmdb_movie_trailer_{$tmdbId}";
+            $cacheKeys[] = "tmdb_movie_providers_{$tmdbId}";
+            if ($includeDetails) {
+                $cacheKeys[] = "tmdb_movie_detail_{$tmdbId}";
+            }
+        }
+
+        $cached = Cache::many($cacheKeys);
+        $result = [];
+        $missing = [];
+
+        foreach ($tmdbIds as $tmdbId) {
+            $trailerKey = "tmdb_movie_trailer_{$tmdbId}";
+            $providersKey = "tmdb_movie_providers_{$tmdbId}";
+            $detailKey = "tmdb_movie_detail_{$tmdbId}";
+
+            $hasTrailer = array_key_exists($trailerKey, $cached) && $cached[$trailerKey] !== null;
+            $hasProviders = array_key_exists($providersKey, $cached) && is_array($cached[$providersKey]);
+            $hasDetails = ! $includeDetails || (array_key_exists($detailKey, $cached) && is_array($cached[$detailKey]) && $cached[$detailKey] !== []);
+
+            $result[$tmdbId] = [
+                'details' => $hasDetails && isset($cached[$detailKey]) ? $cached[$detailKey] : [],
+                'trailer_key' => $hasTrailer ? ($cached[$trailerKey] ?: null) : null,
+                'providers' => $hasProviders ? $cached[$providersKey] : [],
+            ];
+
+            if (! $hasTrailer) {
+                $missing[] = ['type' => 'trailer', 'id' => $tmdbId];
+            }
+            if (! $hasProviders) {
+                $missing[] = ['type' => 'providers', 'id' => $tmdbId];
+            }
+            if ($includeDetails && ! $hasDetails) {
+                $missing[] = ['type' => 'detail', 'id' => $tmdbId];
+            }
+        }
+
+        if ($missing !== []) {
+            $token = config('services.tmdb.token');
+            $queryParams = $this->buildQueryParams();
+            $toCache = [];
+
+            foreach (array_chunk($missing, 40) as $chunk) {
+                $responses = Http::pool(function (Pool $pool) use ($chunk, $token, $queryParams): array {
+                    $requests = [];
+                    foreach ($chunk as $item) {
+                        $tmdbId = $item['id'];
+                        $alias = "{$item['type']}_{$tmdbId}";
+                        $path = match ($item['type']) {
+                            'trailer' => "{$this->baseUrl}/movie/{$tmdbId}/videos",
+                            'providers' => "{$this->baseUrl}/movie/{$tmdbId}/watch/providers",
+                            'detail' => "{$this->baseUrl}/movie/{$tmdbId}",
+                        };
+
+                        $req = $pool->as($alias)->acceptJson()->timeout(5);
+                        if (! empty($token)) {
+                            $req = $req->withToken($token);
+                        }
+
+                        $requests[] = $req->get($path, $queryParams);
+                    }
+
+                    return $requests;
+                });
+
+                foreach ($chunk as $item) {
+                    $tmdbId = $item['id'];
+                    $alias = "{$item['type']}_{$tmdbId}";
+                    $response = $responses[$alias] ?? null;
+
+                    if (! $response instanceof Response || ! $response->successful()) {
+                        continue;
+                    }
+
+                    if ($item['type'] === 'trailer') {
+                        $trailer = $this->extractTrailerKey($response->json('results', []));
+                        $result[$tmdbId]['trailer_key'] = $trailer;
+                        $toCache["tmdb_movie_trailer_{$tmdbId}"] = $trailer ?? '';
+                    } elseif ($item['type'] === 'providers') {
+                        $providers = $this->extractWatchProviders($response->json('results', []));
+                        $result[$tmdbId]['providers'] = $providers;
+                        $toCache["tmdb_movie_providers_{$tmdbId}"] = $providers;
+                    } elseif ($item['type'] === 'detail') {
+                        $details = $response->json();
+                        if (is_array($details) && $details !== []) {
+                            $result[$tmdbId]['details'] = $details;
+                            $toCache["tmdb_movie_detail_{$tmdbId}"] = $details;
+                        }
+                    }
+                }
+            }
+
+            if ($toCache !== []) {
+                Cache::putMany($toCache, now()->addDays(1));
+            }
+        }
+
+        return $result;
     }
 
     /**
@@ -268,29 +474,28 @@ class TMDBService
      */
     public function getMovieDetails(int $tmdbId): array
     {
-        return Cache::remember("tmdb_movie_detail_{$tmdbId}", now()->addDays(1), function () use ($tmdbId): array {
-            $token = config('services.tmdb.token');
-            $apiKey = config('services.tmdb.api_key');
+        $cacheKey = "tmdb_movie_detail_{$tmdbId}";
+        $cached = Cache::get($cacheKey);
 
-            $request = Http::acceptJson();
+        if (is_array($cached) && $cached !== []) {
+            return $cached;
+        }
 
-            if (! empty($token)) {
-                $request->withToken($token);
-            }
+        $response = $this->buildRequest()->get(
+            "{$this->baseUrl}/movie/{$tmdbId}",
+            $this->buildQueryParams()
+        );
 
-            $queryParams = [];
-            if (! empty($apiKey)) {
-                $queryParams['api_key'] = $apiKey;
-            }
+        if ($response->failed()) {
+            return [];
+        }
 
-            $response = $request->get("{$this->baseUrl}/movie/{$tmdbId}", $queryParams);
+        $details = $response->json();
+        if (is_array($details) && $details !== []) {
+            Cache::put($cacheKey, $details, now()->addDays(1));
+        }
 
-            if ($response->failed()) {
-                return [];
-            }
-
-            return $response->json();
-        });
+        return is_array($details) ? $details : [];
     }
 
     /**
@@ -298,98 +503,54 @@ class TMDBService
      */
     public function getMovieTrailerKey(int $tmdbId): ?string
     {
-        return Cache::remember("tmdb_movie_trailer_{$tmdbId}", now()->addDays(1), function () use ($tmdbId): ?string {
-            $token = config('services.tmdb.token');
-            $apiKey = config('services.tmdb.api_key');
+        $cacheKey = "tmdb_movie_trailer_{$tmdbId}";
+        if (Cache::has($cacheKey)) {
+            $cached = Cache::get($cacheKey);
 
-            $request = Http::acceptJson();
-            if (! empty($token)) {
-                $request->withToken($token);
-            }
-            $queryParams = [];
-            if (! empty($apiKey)) {
-                $queryParams['api_key'] = $apiKey;
-            }
+            return $cached ?: null;
+        }
 
-            $response = $request->get("{$this->baseUrl}/movie/{$tmdbId}/videos", $queryParams);
+        $response = $this->buildRequest()->get(
+            "{$this->baseUrl}/movie/{$tmdbId}/videos",
+            $this->buildQueryParams()
+        );
 
-            if ($response->failed()) {
-                return null;
-            }
+        if ($response->failed()) {
+            return null;
+        }
 
-            $results = $response->json('results', []);
-            foreach ($results as $video) {
-                if (isset($video['site'], $video['type'], $video['key']) && $video['site'] === 'YouTube' && ($video['type'] === 'Trailer' || $video['type'] === 'Teaser')) {
-                    return $video['key'];
-                }
-            }
+        $trailer = $this->extractTrailerKey($response->json('results', []));
+        Cache::put($cacheKey, $trailer ?? '', now()->addDays(1));
 
-            return $results[0]['key'] ?? null;
-        });
+        return $trailer;
     }
 
     /**
      * Fetch streaming watch providers for BD (Bangladesh) or global for a movie.
      *
-     * @return array<int, array<string, string>>
+     * @return array<int, array<string, string|null>>
      */
     public function getWatchProviders(int $tmdbId): array
     {
-        return Cache::remember("tmdb_movie_providers_{$tmdbId}", now()->addDays(1), function () use ($tmdbId): array {
-            $token = config('services.tmdb.token');
-            $apiKey = config('services.tmdb.api_key');
+        $cacheKey = "tmdb_movie_providers_{$tmdbId}";
+        $cached = Cache::get($cacheKey);
 
-            $request = Http::acceptJson();
-            if (! empty($token)) {
-                $request->withToken($token);
-            }
-            $queryParams = [];
-            if (! empty($apiKey)) {
-                $queryParams['api_key'] = $apiKey;
-            }
+        if (is_array($cached)) {
+            return $cached;
+        }
 
-            $response = $request->get("{$this->baseUrl}/movie/{$tmdbId}/watch/providers", $queryParams);
+        $response = $this->buildRequest()->get(
+            "{$this->baseUrl}/movie/{$tmdbId}/watch/providers",
+            $this->buildQueryParams()
+        );
 
-            if ($response->failed()) {
-                return [];
-            }
+        if ($response->failed()) {
+            return [];
+        }
 
-            // Try Bangladesh (BD) providers first (flatrate, buy, or rent)
-            $bdResults = array_merge(
-                $response->json('results.BD.flatrate', []),
-                $response->json('results.BD.rent', []),
-                $response->json('results.BD.buy', [])
-            );
+        $providers = $this->extractWatchProviders($response->json('results', []));
+        Cache::put($cacheKey, $providers, now()->addDays(1));
 
-            if (empty($bdResults)) {
-                $bdResults = array_merge(
-                    $response->json('results.US.flatrate', []),
-                    $response->json('results.US.rent', [])
-                );
-            }
-
-            if (empty($bdResults)) {
-                $results = $response->json('results', []);
-                $firstCountry = reset($results);
-                $bdResults = array_merge(
-                    $firstCountry['flatrate'] ?? [],
-                    $firstCountry['rent'] ?? []
-                );
-            }
-
-            $providers = [];
-            $seenNames = [];
-            foreach ($bdResults as $provider) {
-                if (isset($provider['provider_name']) && ! in_array($provider['provider_name'], $seenNames, true)) {
-                    $seenNames[] = $provider['provider_name'];
-                    $providers[] = [
-                        'name' => $provider['provider_name'],
-                        'logo' => isset($provider['logo_path']) ? "https://image.tmdb.org/t/p/w92{$provider['logo_path']}" : null,
-                    ];
-                }
-            }
-
-            return array_slice($providers, 0, 5);
-        });
+        return $providers;
     }
 }
