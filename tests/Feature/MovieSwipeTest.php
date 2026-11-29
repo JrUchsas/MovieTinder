@@ -4,11 +4,8 @@ use App\Models\Movie;
 use App\Models\Swipe;
 use App\Models\User;
 use App\Services\TMDBService;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Inertia\Testing\AssertableInertia as Assert;
-
-uses(RefreshDatabase::class);
 
 test('movie and swipe relationships work correctly', function () {
     $user = User::factory()->create();
@@ -193,11 +190,12 @@ test('user can schedule a watch date and time for a movie', function () {
 
     $response->assertStatus(200);
 
-    $this->assertDatabaseHas('swipes', [
-        'user_id' => $user->id,
-        'movie_id' => $movie->id,
-        'watch_scheduled_at' => '2026-08-15T20:00:00',
-    ]);
+    $swipe = Swipe::where('user_id', $user->id)
+        ->where('movie_id', $movie->id)
+        ->first();
+
+    expect($swipe)->not->toBeNull()
+        ->and($swipe->watch_scheduled_at?->format('Y-m-d\TH:i:s'))->toBe($scheduledAt);
 });
 
 test('user can mark movie as watched with rating and review', function () {

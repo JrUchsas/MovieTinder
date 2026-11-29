@@ -22,9 +22,18 @@ Route::get('dashboard', function (Request $request) {
     $totalLiked = Swipe::where('user_id', $userId)->where('is_liked', true)->count();
     $totalPassed = Swipe::where('user_id', $userId)->where('is_liked', false)->count();
 
-    $recentWatchlist = Movie::whereHas('swipes', function ($query) use ($userId): void {
-        $query->where('user_id', $userId)->where('is_liked', true);
-    })->latest()->take(4)->get();
+    $recentMovieIds = Swipe::where('user_id', $userId)
+        ->where('is_liked', true)
+        ->latest()
+        ->take(4)
+        ->pluck('movie_id')
+        ->all();
+
+    $recentMoviesById = Movie::whereIn('_id', $recentMovieIds)->get()->keyBy('id');
+    $recentWatchlist = collect($recentMovieIds)
+        ->map(static fn (mixed $movieId): ?Movie => $recentMoviesById->get($movieId))
+        ->filter()
+        ->values();
 
     return Inertia::render('Dashboard', [
         'stats' => [

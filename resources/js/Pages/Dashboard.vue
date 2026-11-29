@@ -4,7 +4,7 @@ import { type BreadcrumbItem } from '@/types';
 import { Head, Link } from '@inertiajs/vue3';
 
 interface Movie {
-    id: number;
+    id: string | number;
     tmdb_id: number;
     title: string;
     poster_path: string | null;

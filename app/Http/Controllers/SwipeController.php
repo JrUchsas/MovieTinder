@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Movie;
+use App\Models\Swipe;
 use App\Services\TMDBService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -111,17 +112,23 @@ class SwipeController extends Controller
     {
         $userId = $request->user()->id;
 
-        $movies = Movie::whereHas('swipes', function ($query) use ($userId): void {
-            $query->where('user_id', $userId)
-                ->where('is_liked', true);
-        })
-            ->with(['swipes' => function ($query) use ($userId): void {
-                $query->where('user_id', $userId);
-            }])
+        $likedSwipes = Swipe::where('user_id', $userId)
+            ->where('is_liked', true)
             ->latest()
+            ->get();
+
+        $moviesById = Movie::whereIn('_id', $likedSwipes->pluck('movie_id')->all())
             ->get()
-            ->map(function ($movie) {
-                $userSwipe = $movie->swipes->first();
+            ->keyBy('id');
+
+        $movies = $likedSwipes
+            ->map(function (Swipe $userSwipe) use ($moviesById): ?array {
+                $movie = $moviesById->get($userSwipe->movie_id);
+
+                if (! $movie) {
+                    return null;
+                }
+
                 $tmdbId = (int) $movie->tmdb_id;
                 $details = $this->tmdbService->getMovieDetails($tmdbId);
                 $trailerKey = $this->tmdbService->getMovieTrailerKey($tmdbId);
@@ -144,12 +151,14 @@ class SwipeController extends Controller
                     'production_companies' => isset($details['production_companies']) ? array_column($details['production_companies'], 'name') : [],
                     'trailer_key' => $trailerKey,
                     'providers' => $providers,
-                    'watch_scheduled_at' => $userSwipe?->watch_scheduled_at?->toIso8601String(),
-                    'is_watched' => (bool) ($userSwipe?->is_watched ?? false),
-                    'user_rating' => $userSwipe?->user_rating,
-                    'user_review' => $userSwipe?->user_review,
+                    'watch_scheduled_at' => $userSwipe->watch_scheduled_at?->toIso8601String(),
+                    'is_watched' => (bool) ($userSwipe->is_watched ?? false),
+                    'user_rating' => $userSwipe->user_rating,
+                    'user_review' => $userSwipe->user_review,
                 ];
-            });
+            })
+            ->filter()
+            ->values();
 
         return Inertia::render('Movies/Watchlist', [
             'movies' => $movies,
