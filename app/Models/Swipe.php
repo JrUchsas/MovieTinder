@@ -2,13 +2,14 @@
 
 namespace App\Models;
 
+use Database\Factories\SwipeFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
-use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use MongoDB\Laravel\Eloquent\Model;
 
 class Swipe extends Model
 {
-    /** @use HasFactory<\Database\Factories\SwipeFactory> */
+    /** @use HasFactory<SwipeFactory> */
     use HasFactory;
 
     /**
@@ -34,8 +35,6 @@ class Swipe extends Model
     protected function casts(): array
     {
         return [
-            'user_id' => 'integer',
-            'movie_id' => 'integer',
             'is_liked' => 'boolean',
             'is_watched' => 'boolean',
             'user_rating' => 'integer',

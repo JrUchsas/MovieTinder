@@ -30,7 +30,7 @@ export interface SharedData {
 }
 
 export interface User {
-    id: number;
+    id: string | number;
     name: string;
     email: string;
     avatar?: string;

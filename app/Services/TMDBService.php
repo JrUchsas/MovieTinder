@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Movie;
+use App\Models\Swipe;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 
@@ -14,10 +15,29 @@ class TMDBService
     protected string $baseUrl = 'https://api.themoviedb.org/3';
 
     /**
+     * Get the TMDB IDs of movies that the user has already swiped on.
+     *
+     * @return array<int, int>
+     */
+    protected function getSwipedTmdbIds(int|string $userId): array
+    {
+        $swipedMovieIds = Swipe::where('user_id', $userId)
+            ->pluck('movie_id')
+            ->all();
+
+        if ($swipedMovieIds === []) {
+            return [];
+        }
+
+        return Movie::whereIn('_id', $swipedMovieIds)
+            ->pluck('tmdb_id')
+            ->map(static fn (mixed $id): int => (int) $id)
+            ->all();
+    }
+
+    /**
      * Fetch movies (trending or filtered by genre) from TMDB and filter out movies swiped by the user.
      *
-     * @param  int|string  $userId
-     * @param  int|null  $genreId
      * @return array<int, array<string, mixed>>
      */
     public function getTrendingMovies(int|string $userId, ?int $genreId = null): array
@@ -92,9 +112,7 @@ class TMDBService
         });
 
         // Get array of TMDB IDs that the specified user has already swiped on
-        $swipedTmdbIds = Movie::whereHas('swipes', function ($query) use ($userId): void {
-            $query->where('user_id', $userId);
-        })->pluck('tmdb_id')->toArray();
+        $swipedTmdbIds = $this->getSwipedTmdbIds($userId);
 
         // Filter out movies that the user has swiped on
         $unseenMovies = array_filter($movies, function (array $movie) use ($swipedTmdbIds): bool {
@@ -107,7 +125,6 @@ class TMDBService
     /**
      * Fetch upcoming / unreleased movies from TMDB and filter out movies swiped by the user.
      *
-     * @param  int|string  $userId
      * @return array<int, array<string, mixed>>
      */
     public function getUpcomingMovies(int|string $userId): array
@@ -135,9 +152,7 @@ class TMDBService
         });
 
         // Get array of TMDB IDs that the specified user has already swiped on
-        $swipedTmdbIds = Movie::whereHas('swipes', function ($query) use ($userId): void {
-            $query->where('user_id', $userId);
-        })->pluck('tmdb_id')->toArray();
+        $swipedTmdbIds = $this->getSwipedTmdbIds($userId);
 
         $unseenMovies = array_filter($movies, function (array $movie) use ($swipedTmdbIds): bool {
             return isset($movie['id']) && ! in_array((int) $movie['id'], $swipedTmdbIds, true);
@@ -149,7 +164,6 @@ class TMDBService
     /**
      * Search movies by title query from TMDB.
      *
-     * @param  int|string  $userId
      * @return array<int, array<string, mixed>>
      */
     public function searchMovies(string $query, int|string $userId): array
@@ -180,9 +194,7 @@ class TMDBService
         $results = $response->json('results', []);
 
         // Filter out swiped movies
-        $swipedTmdbIds = Movie::whereHas('swipes', function ($q) use ($userId): void {
-            $q->where('user_id', $userId);
-        })->pluck('tmdb_id')->toArray();
+        $swipedTmdbIds = $this->getSwipedTmdbIds($userId);
 
         $unseenMovies = array_filter($results, function (array $movie) use ($swipedTmdbIds): bool {
             return isset($movie['id']) && ! in_array((int) $movie['id'], $swipedTmdbIds, true);
@@ -194,14 +206,16 @@ class TMDBService
     /**
      * Fetch personalized AI recommended movies based on user's liked watchlist.
      *
-     * @param  int|string  $userId
      * @return array<int, array<string, mixed>>
      */
     public function getRecommendedMovies(int|string $userId): array
     {
-        $likedMovie = Movie::whereHas('swipes', function ($query) use ($userId): void {
-            $query->where('user_id', $userId)->where('is_liked', true);
-        })->latest()->first();
+        $likedSwipe = Swipe::where('user_id', $userId)
+            ->where('is_liked', true)
+            ->latest()
+            ->first();
+
+        $likedMovie = $likedSwipe ? Movie::find($likedSwipe->movie_id) : null;
 
         if (! $likedMovie) {
             return $this->getTrendingMovies($userId);
@@ -238,9 +252,7 @@ class TMDBService
         }
 
         // Get array of TMDB IDs that the user has already swiped on
-        $swipedTmdbIds = Movie::whereHas('swipes', function ($query) use ($userId): void {
-            $query->where('user_id', $userId);
-        })->pluck('tmdb_id')->toArray();
+        $swipedTmdbIds = $this->getSwipedTmdbIds($userId);
 
         $unseen = array_filter($recommended, function (array $movie) use ($swipedTmdbIds): bool {
             return isset($movie['id']) && ! in_array((int) $movie['id'], $swipedTmdbIds, true);

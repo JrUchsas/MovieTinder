@@ -1,5 +1,8 @@
 <?php
 
+use Illuminate\Support\Facades\DB;
+use Tests\TestCase;
+
 /*
 |--------------------------------------------------------------------------
 | Test Case
@@ -11,8 +14,14 @@
 |
 */
 
-pest()->extend(Tests\TestCase::class)
-    ->use(Illuminate\Foundation\Testing\RefreshDatabase::class)
+pest()->extend(TestCase::class)
+    ->beforeEach(function (): void {
+        if (config('database.default') === 'mongodb') {
+            foreach (['users', 'movies', 'swipes', 'password_reset_tokens', 'sessions', 'cache', 'cache_locks'] as $collection) {
+                DB::connection('mongodb')->getCollection($collection)->deleteMany([]);
+            }
+        }
+    })
     ->in('Feature');
 
 /*

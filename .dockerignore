@@ -1,0 +1,15 @@
+/.git
+/.github
+/.idea
+/.vscode
+/node_modules
+/vendor
+/public/build
+/public/hot
+/storage/*.key
+/storage/logs/*
+/database/*.sqlite
+.env
+.env.*
+!.env.example
+tests/
