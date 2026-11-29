@@ -4,11 +4,15 @@ namespace App\Services;
 
 use App\Models\Movie;
 use App\Models\Swipe;
+use DateTimeInterface;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Pool;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use MongoDB\BSON\UTCDateTime;
+use MongoDB\Laravel\Cache\MongoStore;
 
 class TMDBService
 {
@@ -186,31 +190,57 @@ class TMDBService
         $movies = Cache::get($cacheKey);
 
         if (! is_array($movies) || $movies === []) {
-            $request = $this->buildRequest();
+            $token = config('services.tmdb.token');
             $queryParams = $this->buildQueryParams();
 
             if (! empty($genreId)) {
                 $today = now()->format('Y-m-d');
-                $popRes = $request->get("{$this->baseUrl}/discover/movie", array_merge($queryParams, [
-                    'with_genres' => $genreId,
-                    'sort_by' => 'popularity.desc',
-                ]));
-                $upRes = $request->get("{$this->baseUrl}/discover/movie", array_merge($queryParams, [
-                    'with_genres' => $genreId,
-                    'primary_release_date.gte' => $today,
-                    'sort_by' => 'popularity.desc',
-                ]));
+                $responses = Http::pool(function (Pool $pool) use ($token, $queryParams, $genreId, $today): array {
+                    $pop = $pool->as('popular')->acceptJson()->timeout(5);
+                    $up = $pool->as('upcoming')->acceptJson()->timeout(5);
+                    if (! empty($token)) {
+                        $pop = $pop->withToken($token);
+                        $up = $up->withToken($token);
+                    }
 
-                $popular = $popRes->successful() ? $popRes->json('results', []) : [];
-                $upcoming = $upRes->successful() ? $upRes->json('results', []) : [];
+                    return [
+                        $pop->get("{$this->baseUrl}/discover/movie", array_merge($queryParams, [
+                            'with_genres' => $genreId,
+                            'sort_by' => 'popularity.desc',
+                        ])),
+                        $up->get("{$this->baseUrl}/discover/movie", array_merge($queryParams, [
+                            'with_genres' => $genreId,
+                            'primary_release_date.gte' => $today,
+                            'sort_by' => 'popularity.desc',
+                        ])),
+                    ];
+                });
+
+                $popRes = $responses['popular'] ?? null;
+                $upRes = $responses['upcoming'] ?? null;
+                $popular = ($popRes instanceof Response && $popRes->successful()) ? $popRes->json('results', []) : [];
+                $upcoming = ($upRes instanceof Response && $upRes->successful()) ? $upRes->json('results', []) : [];
 
                 $movies = $this->deduplicateMovies(array_merge($popular, $upcoming));
             } else {
-                $trendingResponse = $request->get("{$this->baseUrl}/trending/movie/day", $queryParams);
-                $upcomingResponse = $request->get("{$this->baseUrl}/movie/upcoming", $queryParams);
+                $responses = Http::pool(function (Pool $pool) use ($token, $queryParams): array {
+                    $trend = $pool->as('trending')->acceptJson()->timeout(5);
+                    $up = $pool->as('upcoming')->acceptJson()->timeout(5);
+                    if (! empty($token)) {
+                        $trend = $trend->withToken($token);
+                        $up = $up->withToken($token);
+                    }
 
-                $trending = $trendingResponse->successful() ? $trendingResponse->json('results', []) : [];
-                $upcoming = $upcomingResponse->successful() ? $upcomingResponse->json('results', []) : [];
+                    return [
+                        $trend->get("{$this->baseUrl}/trending/movie/day", $queryParams),
+                        $up->get("{$this->baseUrl}/movie/upcoming", $queryParams),
+                    ];
+                });
+
+                $trendingResponse = $responses['trending'] ?? null;
+                $upcomingResponse = $responses['upcoming'] ?? null;
+                $trending = ($trendingResponse instanceof Response && $trendingResponse->successful()) ? $trendingResponse->json('results', []) : [];
+                $upcoming = ($upcomingResponse instanceof Response && $upcomingResponse->successful()) ? $upcomingResponse->json('results', []) : [];
 
                 $movies = $this->deduplicateMovies(array_merge($trending, $upcoming));
             }
@@ -374,7 +404,7 @@ class TMDBService
             }
         }
 
-        $cached = Cache::many($cacheKeys);
+        $cached = $this->cacheGetMany($cacheKeys);
         $result = [];
         $missing = [];
 
@@ -460,11 +490,98 @@ class TMDBService
             }
 
             if ($toCache !== []) {
-                Cache::putMany($toCache, now()->addDays(1));
+                $this->cachePutMany($toCache, now()->addDays(1));
             }
         }
 
         return $result;
+    }
+
+    /**
+     * Read multiple cache keys in a single MongoDB $in query when using MongoStore.
+     *
+     * @param  array<int, string>  $keys
+     * @return array<string, mixed>
+     */
+    protected function cacheGetMany(array $keys): array
+    {
+        if ($keys === []) {
+            return [];
+        }
+
+        $store = Cache::getStore();
+        if (! $store instanceof MongoStore) {
+            return Cache::many($keys);
+        }
+
+        $prefix = $store->getPrefix();
+        $prefixedToKey = [];
+        foreach ($keys as $key) {
+            $prefixedToKey[$prefix.$key] = $key;
+        }
+
+        $collection = DB::connection(config('cache.stores.mongodb.connection', 'mongodb'))
+            ->getCollection(config('cache.stores.mongodb.collection', 'cache'));
+
+        $now = new UTCDateTime;
+        $cursor = $collection->find(
+            [
+                '_id' => ['$in' => array_keys($prefixedToKey)],
+                'expires_at' => ['$gt' => $now],
+            ],
+            ['projection' => ['value' => 1]]
+        );
+
+        $results = array_fill_keys($keys, null);
+        foreach ($cursor as $doc) {
+            $rawId = (string) ($doc['_id'] ?? '');
+            if (! isset($prefixedToKey[$rawId])) {
+                continue;
+            }
+            $val = $doc['value'] ?? null;
+            $results[$prefixedToKey[$rawId]] = is_string($val) ? unserialize($val, ['allowed_classes' => false]) : $val;
+        }
+
+        return $results;
+    }
+
+    /**
+     * Write multiple cache entries in a single MongoDB bulkWrite when using MongoStore.
+     *
+     * @param  array<string, mixed>  $values
+     */
+    protected function cachePutMany(array $values, DateTimeInterface $expiresAt): void
+    {
+        if ($values === []) {
+            return;
+        }
+
+        $store = Cache::getStore();
+        if (! $store instanceof MongoStore) {
+            Cache::putMany($values, $expiresAt);
+
+            return;
+        }
+
+        $prefix = $store->getPrefix();
+        $utcExpires = new UTCDateTime($expiresAt);
+        $operations = [];
+
+        foreach ($values as $key => $value) {
+            $serialized = (is_int($value) || is_float($value)) ? $value : serialize($value);
+            $operations[] = [
+                'updateOne' => [
+                    ['_id' => $prefix.$key],
+                    ['$set' => ['value' => $serialized, 'expires_at' => $utcExpires]],
+                    ['upsert' => true],
+                ],
+            ];
+        }
+
+        $collection = DB::connection(config('cache.stores.mongodb.connection', 'mongodb'))
+            ->getCollection(config('cache.stores.mongodb.collection', 'cache'));
+
+        $collection->bulkWrite($operations);
     }
 
     /**
