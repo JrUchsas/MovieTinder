@@ -14,6 +14,12 @@ jobs:
   ci:
     runs-on: ubuntu-latest
 
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -22,6 +28,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: 8.4
+          extensions: mongodb
           tools: composer:v2
           coverage: xdebug
 
@@ -33,9 +40,6 @@ jobs:
 
       - name: Install Node Dependencies
         run: npm ci
-
-      - name: Create SQLite Database
-        run: touch database/database.sqlite
 
       - name: Install Dependencies
         run: composer install --no-interaction --prefer-dist --optimize-autoloader
@@ -53,4 +57,7 @@ jobs:
         run: npm run build
 
       - name: Tests
+        env:
+          MONGODB_URI: mongodb://127.0.0.1:27017
+          MONGODB_DATABASE: movietinderdb_test
         run: ./vendor/bin/pest
