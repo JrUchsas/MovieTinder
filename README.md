@@ -4,6 +4,8 @@ MovieTinder is a modern, high-fidelity web application built using **Laravel 12*
 
 Users can explore trending, upcoming, or search-query-based movies, swipe cards to "Like" or "Pass" them, manage a custom watchlist, schedule watch dates, and mark movies as watched with custom ratings and reviews.
 
+🌐 **Live Website**: [https://movietinder.onrender.com/](https://movietinder.onrender.com/)
+
 ---
 
 ## ✨ Features
@@ -27,7 +29,7 @@ Users can explore trending, upcoming, or search-query-based movies, swipe cards 
 - **Styling**: [TailwindCSS v3](https://tailwindcss.com/)
 - **Bundler**: [Vite](https://vite.dev/)
 - **Testing**: [Pest PHP v3](https://pestphp.com/) & [PHPUnit v11](https://phpunit.de/)
-- **Database**: SQLite / PostgreSQL / MySQL (supported out-of-the-box via Eloquent)
+- **Database**: [MongoDB Atlas](https://www.mongodb.com/atlas) via [`mongodb/laravel-mongodb`](https://github.com/mongodb/laravel-mongodb)
 - **API Provider**: [The Movie Database (TMDB) API](https://www.themoviedb.org/documentation/api)
 
 ---
@@ -35,9 +37,10 @@ Users can explore trending, upcoming, or search-query-based movies, swipe cards 
 ## 📦 Getting Started & Installation
 
 ### Prerequisites
-- PHP 8.2+
+- PHP 8.2+ with `ext-mongodb`
 - Composer
 - Node.js (v18+) & NPM
+- MongoDB Atlas (or local MongoDB instance)
 
 ### Setup Instructions
 
@@ -71,10 +74,15 @@ Users can explore trending, upcoming, or search-query-based movies, swipe cards 
    TMDB_TOKEN="your_bearer_token_here"
    ```
 
-6. **Database Setup**
-   Choose your preferred database config in `.env` and migrate the tables:
+6. **Database Setup (MongoDB Atlas)**
+   Add your MongoDB connection string and database name in `.env`, then create the MongoDB collections and indexes:
+   ```env
+   DB_CONNECTION=mongodb
+   MONGODB_URI="your_mongodb_atlas_uri"
+   MONGODB_DATABASE=movietinderdb
+   ```
    ```bash
-   php artisan migrate
+   php artisan migrate --path=database/migrations/mongodb
    ```
 
 7. **Compile Frontend Assets**
@@ -139,4 +147,8 @@ php artisan test --compact
 
 ## 🚀 Deployment
 
-The fastest way to deploy and scale this application is using **[Laravel Cloud](https://cloud.laravel.com/)**. You can provision background jobs, caching databases, database migrations, and manage deployment updates in a single workflow.
+This application is deployed on **[Render](https://render.com/)** using the included `Dockerfile` and **MongoDB Atlas**:
+
+- **Live URL**: [https://movietinder.onrender.com/](https://movietinder.onrender.com/)
+- **Runtime**: Docker (`Dockerfile` builds Vite assets, installs PHP 8.3 + Apache + `mongodb`, caches config/views, and runs MongoDB index migrations on startup)
+- **Health Check Path**: `/up`
